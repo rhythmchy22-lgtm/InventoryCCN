@@ -1,15 +1,30 @@
-import fs from 'fs';
-import path from 'path';
-import bcrypt from 'bcryptjs';
 import { prisma } from './src/lib/prisma';
 import type { 
   InventoryItem, StockActivity, NotificationAlert, User, ItemCategory,
   AttendanceRecord, AttendanceSettings, QRToken, Tenant, RentPayment,
-  Role, AuditLogEntry, UserPermissions, SalaryPayment 
+  Role, AuditLogEntry, SalaryPayment 
 } from './src/types';
 
-const DB_DIR = path.join(process.cwd(), 'data');
-const DB_FILE = path.join(DB_DIR, 'inventory_db.json');
+// ===== CONSTANTS =====
+const DEFAULT_LIMIT = 100;
+const MAX_LIMIT = 1000;
+const MIN_QUANTITY = 0;
+
+// ===== LOGGER SERVICE =====
+class DatabaseLogger {
+  info(msg: string, data?: any) {
+    console.log(`[DB] ${msg}`, data || '');
+  }
+
+  error(msg: string, error?: any) {
+    const errorMsg = error?.message || String(error) || 'Unknown error';
+    console.error(`[DB ERROR] ${msg}`, errorMsg);
+  }
+
+  warn(msg: string, data?: any) {
+    console.warn(`[DB WARN] ${msg}`, data || '');
+  }
+}
 
 /**
  * Enhanced Database class with improved error handling, validation, and performance
@@ -17,11 +32,7 @@ const DB_FILE = path.join(DB_DIR, 'inventory_db.json');
 class Database {
   private initPromise: Promise<void> | null = null;
   private isPostgres: boolean;
-  private logger = {
-    info: (msg: string, data?: any) => console.log(`[DB] ${msg}`, data || ''),
-    error: (msg: string, error?: any) => console.error(`[DB ERROR] ${msg}`, error?.message || error || ''),
-    warn: (msg: string, data?: any) => console.warn(`[DB WARN] ${msg}`, data || '')
-  };
+  private logger = new DatabaseLogger();
 
   constructor() {
     this.isPostgres = (process.env.DATABASE_URL?.startsWith('postgres') || 
@@ -95,6 +106,38 @@ class Database {
       throw new Error(`${fieldName} is required and cannot be empty`);
     }
     return value.trim();
+  }
+
+  /**
+   * Validate positive number
+   */
+  private validatePositiveNumber(value: any, fieldName: string): number {
+    const num = Number(value);
+    if (isNaN(num) || num < 0) {
+      throw new Error(`${fieldName} must be a non-negative number`);
+    }
+    return num;
+  }
+
+  /**
+   * Sanitize pagination parameters
+   */
+  private sanitizePagination(limit?: number, offset?: number) {
+    const take = limit ? Math.min(Math.max(limit, 1), MAX_LIMIT) : DEFAULT_LIMIT;
+    const skip = offset ? Math.max(offset, 0) : 0;
+    return { take, skip };
+  }
+
+  /**
+   * Safe JSON parse with error handling
+   */
+  private safeJsonParse(json: string, fallback: any = null): any {
+    try {
+      return JSON.parse(json);
+    } catch (err) {
+      this.logger.warn('JSON parse error', err);
+      return fallback;
+    }
   }
 
   // ===== MAPPERS =====
@@ -287,60 +330,72 @@ class Database {
     };
   }
 
+  // ===== TRANSACTION HELPERS =====
+
   /**
-   * Safe JSON parse with error handling
+   * Calculate new stock quantity based on transaction type
    */
-  private safeJsonParse(json: string, fallback: any = null): any {
-    try {
-      return JSON.parse(json);
-    } catch (err) {
-      this.logger.warn('JSON parse error', err);
-      return fallback;
+  private calculateNewQuantity(current: number, type: 'IN' | 'OUT', quantity: number): number {
+    if (type === 'IN') {
+      return current + quantity;
+    } else {
+      if (current < quantity) {
+        throw new Error(`Insufficient stock. Current: ${current}, Requested: ${quantity}`);
+      }
+      return current - quantity;
     }
+  }
+
+  /**
+   * Execute stock adjustment within a transaction
+   */
+  private async executeStockAdjustmentTransaction(
+    id: string,
+    change: { type: 'IN' | 'OUT'; quantity: number },
+    username: string
+  ) {
+    return prisma.$transaction(async (tx) => {
+      // Apply row-level lock for PostgreSQL
+      if (this.isPostgres) {
+        await tx.$executeRaw`SELECT id FROM inventory_items WHERE id = ${id} FOR UPDATE`;
+      }
+      
+      const item = await tx.inventoryItem.findUnique({ where: { id } });
+      if (!item) throw new Error('Item not found');
+
+      const beforeQty = item.quantity;
+      const afterQty = this.calculateNewQuantity(beforeQty, change.type, change.quantity);
+      const ts = this.getCurrentTimestamp();
+
+      const updated = await tx.inventoryItem.update({
+        where: { id },
+        data: { 
+          quantity: afterQty,
+          last_updated_by: username.trim(),
+          updated_at: ts
+        }
+      });
+
+      return { beforeQty, afterQty, updated, ts };
+    });
   }
 
   // ===== USERS API =====
 
   public async getUsers(limit?: number, offset?: number) {
     await this.init();
+    const { take, skip } = this.sanitizePagination(limit, offset);
+    
     try {
       const rows = await prisma.user.findMany({
-        ...(limit && { take: limit }),
-        ...(offset && { skip: offset }),
+        take,
+        skip,
         orderBy: { created_at: 'desc' }
       });
       return rows.map(r => this.mapUserRow(r)!).filter(Boolean);
     } catch (err: any) {
       this.logger.error('Failed to fetch users', err);
       throw new Error('Unable to fetch users from database');
-    }
-  }
-
-  private async getUsersWithHash() {
-    await this.init();
-    try {
-      const rows = await prisma.user.findMany({});
-      return rows.map((u: any) => ({
-        id: u.id,
-        username: u.username,
-        name: u.name,
-        email: u.email,
-        phoneNumber: u.phone_number,
-        role: u.roleName,
-        status: u.status,
-        baseSalary: u.base_salary !== undefined ? Number(u.base_salary) : 0,
-        registeredDeviceId: u.registered_device_id,
-        registeredDeviceName: u.registered_device_name,
-        registeredDeviceDate: u.registered_device_date,
-        lastAttendanceDeviceName: u.last_attendance_device_name,
-        lastAttendanceDeviceId: u.last_attendance_id,
-        customPermissions: u.custom_permissions ? this.safeJsonParse(u.custom_permissions) : undefined,
-        createdAt: u.created_at,
-        passwordHash: u.password_hash
-      }));
-    } catch (err: any) {
-      this.logger.error('Failed to fetch users with hash', err);
-      throw new Error('Unable to fetch user credentials');
     }
   }
 
@@ -386,7 +441,7 @@ class Database {
           roleName: user.role.trim(),
           status: user.status || 'Active',
           password_hash: user.passwordHash,
-          base_salary: Number(user.baseSalary || 0),
+          base_salary: this.validatePositiveNumber(user.baseSalary || 0, 'Base salary'),
           registered_device_id: user.registeredDeviceId || null,
           registered_device_name: user.registeredDeviceName || null,
           registered_device_date: user.registeredDeviceDate || null,
@@ -422,7 +477,7 @@ class Database {
       if (update.phoneNumber !== undefined) data.phone_number = update.phoneNumber?.trim() || null;
       if (update.role !== undefined) data.roleName = this.validateString(update.role, 'Role');
       if (update.status !== undefined) data.status = update.status;
-      if (update.baseSalary !== undefined) data.base_salary = Number(update.baseSalary);
+      if (update.baseSalary !== undefined) data.base_salary = this.validatePositiveNumber(update.baseSalary, 'Base salary');
       if (update.registeredDeviceId !== undefined) data.registered_device_id = update.registeredDeviceId;
       if (update.registeredDeviceName !== undefined) data.registered_device_name = update.registeredDeviceName;
       if (update.registeredDeviceDate !== undefined) data.registered_device_date = update.registeredDeviceDate;
@@ -486,10 +541,12 @@ class Database {
 
   public async getRoles(limit?: number, offset?: number) {
     await this.init();
+    const { take, skip } = this.sanitizePagination(limit, offset);
+    
     try {
       const rows = await prisma.role.findMany({
-        ...(limit && { take: limit }),
-        ...(offset && { skip: offset }),
+        take,
+        skip,
         orderBy: { name: 'asc' }
       });
       return rows.map(r => this.mapRoleRow(r)!).filter(Boolean);
@@ -584,11 +641,13 @@ class Database {
 
   public async getAuditLogs(limit = 100, offset = 0) {
     await this.init();
+    const { take, skip } = this.sanitizePagination(limit, offset);
+    
     try {
       const rows = await prisma.auditLog.findMany({
         orderBy: { timestamp: 'desc' },
-        take: limit,
-        skip: offset
+        take,
+        skip
       });
       return rows.map(r => this.mapAuditLog(r)!).filter(Boolean);
     } catch (err: any) {
@@ -631,10 +690,12 @@ class Database {
 
   public async getItems(limit?: number, offset?: number) {
     await this.init();
+    const { take, skip } = this.sanitizePagination(limit, offset);
+    
     try {
       const rows = await prisma.inventoryItem.findMany({
-        ...(limit && { take: limit }),
-        ...(offset && { skip: offset }),
+        take,
+        skip,
         orderBy: { name: 'asc' }
       });
       return rows.map(r => this.mapItem(r)!).filter(Boolean);
@@ -665,9 +726,8 @@ class Database {
     this.validateString(item.name, 'Item name');
     this.validateString(item.category, 'Item category');
     this.validateString(username, 'Username');
-
-    if (item.quantity < 0) throw new Error('Quantity cannot be negative');
-    if (item.minStockLevel < 0) throw new Error('Minimum stock level cannot be negative');
+    this.validatePositiveNumber(item.quantity, 'Quantity');
+    this.validatePositiveNumber(item.minStockLevel, 'Minimum stock level');
 
     try {
       if (item.sku?.trim()) {
@@ -750,8 +810,7 @@ class Database {
       if (update.category !== undefined) data.category = this.validateString(update.category, 'Item category');
       if (update.sku !== undefined) data.sku = update.sku?.trim() || null;
       if (update.minStockLevel !== undefined) {
-        if (update.minStockLevel < 0) throw new Error('Minimum stock level cannot be negative');
-        data.min_stock_level = Number(update.minStockLevel);
+        data.min_stock_level = this.validatePositiveNumber(update.minStockLevel, 'Minimum stock level');
       }
       if (update.description !== undefined) data.description = update.description?.trim() || '';
 
@@ -779,42 +838,15 @@ class Database {
     if (!change.type || !['IN', 'OUT'].includes(change.type)) {
       throw new Error('Type must be either IN or OUT');
     }
-    if (change.quantity <= 0) throw new Error('Quantity must be greater than zero');
+    this.validatePositiveNumber(change.quantity, 'Quantity');
 
     try {
-      const transactionResult = await prisma.$transaction(async (tx) => {
-        // Apply row-level lock for PostgreSQL
-        if (this.isPostgres) {
-          await tx.$executeRaw`SELECT id FROM inventory_items WHERE id = ${id} FOR UPDATE`;
-        } else {
-          await tx.$executeRaw`SELECT id FROM inventory_items WHERE id = ${id}`;
-        }
-        
-        const item = await tx.inventoryItem.findUnique({ where: { id } });
-        if (!item) throw new Error('Item not found');
+      const { beforeQty, afterQty, updated, ts } = await this.executeStockAdjustmentTransaction(
+        id,
+        change,
+        username
+      );
 
-        const beforeQty = item.quantity;
-        let afterQty = beforeQty;
-
-        if (change.type === 'IN') {
-          afterQty = beforeQty + change.quantity;
-        } else {
-          if (beforeQty < change.quantity) {
-            throw new Error(`Insufficient stock. Current: ${beforeQty}, Requested: ${change.quantity}`);
-          }
-          afterQty = beforeQty - change.quantity;
-        }
-
-        const ts = this.getCurrentTimestamp();
-        const updated = await tx.inventoryItem.update({
-          where: { id },
-          data: { quantity: afterQty, last_updated_by: username.trim(), updated_at: ts }
-        });
-
-        return { beforeQty, afterQty, updated, ts };
-      });
-
-      const { beforeQty, afterQty, updated, ts } = transactionResult;
       const mappedItem = this.mapItem(updated)!;
       const userObj = await this.findUserByUsername(username);
 
@@ -866,15 +898,44 @@ class Database {
     }
   }
 
+  /**
+   * Batch create items for bulk imports
+   */
+  public async createItemsBatch(items: Array<Omit<InventoryItem, 'id' | 'updatedAt' | 'lastUpdatedBy'>>, username: string) {
+    await this.init();
+    this.validateString(username, 'Username');
+
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new Error('Items array cannot be empty');
+    }
+
+    try {
+      const createdItems: InventoryItem[] = [];
+      
+      for (const item of items) {
+        const created = await this.createItem(item, username);
+        createdItems.push(created);
+      }
+
+      this.logger.info(`Batch created ${createdItems.length} items`);
+      return createdItems;
+    } catch (err: any) {
+      this.logger.error('Failed to batch create items', err);
+      throw err;
+    }
+  }
+
   // ===== ACTIVITIES API =====
 
   public async getActivities(limit = 100, offset = 0) {
     await this.init();
+    const { take, skip } = this.sanitizePagination(limit, offset);
+    
     try {
       const rows = await prisma.stockActivity.findMany({
         orderBy: { timestamp: 'desc' },
-        take: limit,
-        skip: offset
+        take,
+        skip
       });
       return rows.map(r => this.mapActivity(r)!).filter(Boolean);
     } catch (err: any) {
@@ -918,12 +979,14 @@ class Database {
 
   public async getNotifications(limit = 100, offset = 0, unreadOnly = false) {
     await this.init();
+    const { take, skip } = this.sanitizePagination(limit, offset);
+    
     try {
       const rows = await prisma.notification.findMany({
         where: unreadOnly ? { is_read: false } : undefined,
         orderBy: { timestamp: 'desc' },
-        take: limit,
-        skip: offset
+        take,
+        skip
       });
       return rows.map(r => this.mapNotification(r)!).filter(Boolean);
     } catch (err: any) {
@@ -981,6 +1044,63 @@ class Database {
     }
   }
 
+  // ===== TENANT API (WITH PAGINATION) =====
+
+  public async getTenants(limit?: number, offset?: number) {
+    await this.init();
+    const { take, skip } = this.sanitizePagination(limit, offset);
+    
+    try {
+      const rows = await prisma.tenant.findMany({
+        take,
+        skip,
+        orderBy: { created_at: 'desc' }
+      });
+      return rows.map(r => this.mapTenant(r)!).filter(Boolean);
+    } catch (err: any) {
+      this.logger.error('Failed to fetch tenants', err);
+      throw new Error('Unable to fetch tenants');
+    }
+  }
+
+  // ===== RENT PAYMENT API (WITH PAGINATION) =====
+
+  public async getRentPayments(limit?: number, offset?: number) {
+    await this.init();
+    const { take, skip } = this.sanitizePagination(limit, offset);
+    
+    try {
+      const rows = await prisma.rentPayment.findMany({
+        take,
+        skip,
+        orderBy: { created_at: 'desc' }
+      });
+      return rows.map(r => this.mapRentPayment(r)!).filter(Boolean);
+    } catch (err: any) {
+      this.logger.error('Failed to fetch rent payments', err);
+      throw new Error('Unable to fetch rent payments');
+    }
+  }
+
+  // ===== SALARY PAYMENT API (WITH PAGINATION) =====
+
+  public async getSalaryPayments(limit?: number, offset?: number) {
+    await this.init();
+    const { take, skip } = this.sanitizePagination(limit, offset);
+    
+    try {
+      const rows = await prisma.salaryPayment.findMany({
+        take,
+        skip,
+        orderBy: { created_at: 'desc' }
+      });
+      return rows.map(r => this.mapSalaryPayment(r)!).filter(Boolean);
+    } catch (err: any) {
+      this.logger.error('Failed to fetch salary payments', err);
+      throw new Error('Unable to fetch salary payments');
+    }
+  }
+
   // ===== HELPER METHODS =====
 
   private async checkLowStockAndAlert(item: InventoryItem) {
@@ -1000,8 +1120,15 @@ class Database {
 
   private async seedData() {
     try {
+      // Check if roles already exist
+      const existingRoles = await prisma.role.count();
+      if (existingRoles > 0) {
+        this.logger.info('Database already seeded with roles');
+        return;
+      }
+
       // Seed default roles
-      const adminRole = await prisma.role.create({
+      await prisma.role.create({
         data: {
           id: this.generateId('role'),
           name: 'Administrator',
@@ -1011,7 +1138,34 @@ class Database {
         }
       });
 
-      this.logger.info('Database seed completed');
+      await prisma.role.create({
+        data: {
+          id: this.generateId('role'),
+          name: 'Manager',
+          description: 'Manage inventory and staff',
+          permissions: JSON.stringify({ 
+            inventory: true, 
+            users: true, 
+            audit: true 
+          }),
+          is_system: true
+        }
+      });
+
+      await prisma.role.create({
+        data: {
+          id: this.generateId('role'),
+          name: 'User',
+          description: 'Basic user access',
+          permissions: JSON.stringify({ 
+            inventory: true,
+            audit: false 
+          }),
+          is_system: true
+        }
+      });
+
+      this.logger.info('Database seed completed with default roles');
     } catch (err: any) {
       this.logger.error('Failed to seed database', err);
     }
